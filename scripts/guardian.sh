@@ -46,7 +46,7 @@ notify() {
 }
 
 is_gateway_running() {
-    pgrep -f "openclaw" >/dev/null 2>&1
+    $OPENCLAW_CMD gateway status 2>/dev/null | grep -qi "running\|online"
 }
 
 # ── Memory Safety ──────────────────────────────────────────────────────────────
