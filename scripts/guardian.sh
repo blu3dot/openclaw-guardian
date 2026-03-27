@@ -157,7 +157,15 @@ prune_stale_sessions() {
 
     # openclaw sessions list → find stale (last activity > STALE_MINUTES)
     # If sessions API is not available, fall back to gateway restart only
+    #
+    # PHASE-1 FIX (Banneker cosmetic note): the original used a `while read | pipe`
+    # subshell which trapped the pruned counter inside a child process.
+    # Fixed: write stale session keys to a temp file, loop outside the pipe,
+    # so the pruned counter increments in the parent shell.
     local pruned=0
+    local stale_sessions_file
+    stale_sessions_file=$(mktemp)
+
     if $OPENCLAW_CMD sessions list --json 2>/dev/null | python3 -c "
 import sys, json
 from datetime import datetime, timezone, timedelta
@@ -167,15 +175,19 @@ stale = [s for s in sessions if s.get('kind') not in ('main', 'current')
          and datetime.fromisoformat(s.get('lastActivity', '2000-01-01T00:00:00Z').replace('Z','+00:00')) < stale_cutoff]
 for s in stale:
     print(s['sessionKey'])
-" 2>/dev/null | while read -r session_key; do
-        log "Pruning stale session: $session_key"
-        $OPENCLAW_CMD sessions delete "$session_key" 2>/dev/null || true
-        pruned=$((pruned + 1))
-    done; then
+" 2>/dev/null > "$stale_sessions_file"; then
+        # Loop outside pipe — counter increments in parent shell
+        while IFS= read -r session_key; do
+            [[ -z "$session_key" ]] && continue
+            log "Pruning stale session: $session_key"
+            $OPENCLAW_CMD sessions delete "$session_key" 2>/dev/null || true
+            pruned=$((pruned + 1))
+        done < "$stale_sessions_file"
         log "Stale session pruning complete ($pruned sessions removed)"
     else
         log "Sessions API unavailable — skipping selective pruning, restarting gateway only"
     fi
+    rm -f "$stale_sessions_file"
 
     try_gateway_restart
 }
@@ -216,10 +228,45 @@ repair_gateway() {
     sleep "$COOLDOWN_PERIOD"
 }
 
+# ── Log Watcher Trigger Check ─────────────────────────────────────────────────
+# Phase 1: log-watcher.sh runs as a co-process and writes to this trigger file
+# when it detects bloat. We check it each health cycle and clear it after response.
+BLOAT_TRIGGER_FILE="${GUARDIAN_BLOAT_TRIGGER:-/tmp/guardian-bloat-trigger}"
+
+check_bloat_trigger() {
+    if [[ -f "$BLOAT_TRIGGER_FILE" ]]; then
+        local count
+        count=$(cat "$BLOAT_TRIGGER_FILE" 2>/dev/null || echo "?")
+        log "🔔 Bloat trigger file detected (count=$count) — initiating prune"
+        notify "Session bloat trigger received (${count} consecutive timeouts) — pruning"
+        rm -f "$BLOAT_TRIGGER_FILE"
+        prune_stale_sessions
+    fi
+}
+
+# ── Start Co-process Log Watcher (Phase 1) ────────────────────────────────────
+start_log_watcher() {
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    local watcher="$script_dir/monitor/log-watcher.sh"
+    if [[ -x "$watcher" ]]; then
+        LOG_WATCH_TARGET="${GUARDIAN_LOG_TARGET:-/tmp/openclaw-gateway.log}" \
+        BLOAT_TRIGGER_FILE="$BLOAT_TRIGGER_FILE" \
+        GUARDIAN_BLOAT_THRESHOLD="$BLOAT_THRESHOLD" \
+        GUARDIAN_LOG="$LOG_FILE" \
+        bash "$watcher" &
+        log "📡 Log watcher started (PID $!) for $GUARDIAN_LOG_TARGET"
+    else
+        log "⚠️  log-watcher.sh not found at $watcher — using polling fallback only"
+    fi
+}
+
 # ── Main Loop ─────────────────────────────────────────────────────────────────
 log "🚀 OpenClaw Guardian started (check=${CHECK_INTERVAL}s, max_repair=${MAX_REPAIR_ATTEMPTS}, bloat_threshold=${BLOAT_THRESHOLD})"
 notify "Guardian started on $(hostname)"
 mkdir -p "$SNAPSHOT_DIR"
+
+start_log_watcher
 
 while true; do
     daily_snapshot
@@ -227,6 +274,8 @@ while true; do
     if ! is_gateway_running; then
         repair_gateway
     else
+        # Check real-time bloat trigger first, then fallback polling
+        check_bloat_trigger
         check_session_bloat
     fi
 
